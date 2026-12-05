@@ -12,12 +12,19 @@
 
 #include <tubus/utils.h>
 #include <tubus/buffer.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
 #include <random>
 #include <future>
 #include <boost/asio/ip/tcp.hpp>
 
 #ifdef _WIN32
 #include <mstcpip.h>
+#ifndef TCP_MAXRT
+#define TCP_MAXRT 5
+#endif
 #else
 #include <netinet/tcp.h>
 #endif
@@ -32,6 +39,70 @@ static constexpr uint64_t head_size = sizeof(uint64_t) * 2;
 static constexpr uint64_t signature = 0x09090001;
 
 typedef std::function<void(const boost::system::error_code&, size_t)> io_callback;
+
+struct tcp_timeouts_t 
+{
+#ifdef _WIN32
+    ULONG keepalivetime;
+    ULONG keepaliveinterval;
+    DWORD maxrt;
+#else
+    int keepidle;
+    int keepintvl;
+    int keepcnt;
+    unsigned int user_timeout;
+#endif
+};
+
+bool calc_tcp_timeouts(tcp_timeouts_t& out)
+{
+    int32_t expected_sec = qos::keepalive_timeout().total_seconds();
+    if (expected_sec < 5)
+        return false;
+
+#ifdef _WIN32
+    const int win_fixed_probes = 10; // In Windows Vista+ there are always 10 attempts
+    ULONG target_ms = (ULONG)expected_sec * 1000;
+
+    // We allocate ~25% of the time to 10 probes (minimum 200 ms per probe)
+    ULONG interval_ms = (ULONG)round((target_ms * 0.25) / win_fixed_probes);
+    if (interval_ms < 200)
+        interval_ms = 200;
+
+    ULONG probes_total_ms = interval_ms * win_fixed_probes;
+    ULONG time_ms = (target_ms > probes_total_ms + 1000) 
+                    ? (target_ms - probes_total_ms) 
+                    : 1000;
+
+    // +20% margin for data loss retransmissions (TCP_MAXRT is set in seconds)
+    DWORD rto_margin = (DWORD)round(expected_sec * 0.2);
+    if (rto_margin < 2)
+        rto_margin = 2;
+
+    out.keepalivetime = time_ms;
+    out.keepaliveinterval = interval_ms;
+    out.maxrt = (DWORD)expected_sec + rto_margin;
+#else
+    int keepcnt = 3;
+    int keepintvl = (int)round((expected_sec * 0.2) / keepcnt);
+    if (keepintvl < 1)
+        keepintvl = 1;
+
+    int keepidle = expected_sec - (keepintvl * keepcnt);
+    if (keepidle < 1)
+        keepidle = 1;
+
+    int rto_margin = (int)round(expected_sec * 0.2);
+    if (rto_margin < 2)
+        rto_margin = 2;
+
+    out.keepidle = keepidle;
+    out.keepintvl = keepintvl;
+    out.keepcnt = keepcnt;
+    out.user_timeout = (unsigned int)(expected_sec + rto_margin) * 1000;
+#endif
+    return true;
+}
 
 class stream : public std::enable_shared_from_this<stream>
 {
@@ -202,26 +273,45 @@ private:
 
     void set_keepalive_time()
     {
-        boost::asio::ip::tcp::socket::keep_alive keep;
-        boost::system::error_code ec;
-        m_socket.get_option(keep, ec);
+        tcp_timeouts_t timeouts;
+        if (!calc_tcp_timeouts(timeouts))
+            return;
 
-        if (!m_socket.get_option(keep, ec) && keep.value()) 
-        {
+        boost::system::error_code ec;
+        m_socket.set_option(boost::asio::socket_base::keep_alive(true), ec);
+        if (ec)
+            std::cerr << "set_option keepalive: " << ec.message() << std::endl;
+
+        auto socket = m_socket.native_handle();
+
 #ifdef _WIN32
-            tcp_keepalive keepalive;
-            keepalive.onoff = 1;
-            keepalive.keepalivetime = std::max(5000UL, static_cast<unsigned long>(qos::keepalive_timeout().total_milliseconds()));
-            keepalive.keepaliveinterval = 1000UL;
-            DWORD returned = 0;
-            WSAIoctl(m_socket.native_handle(), SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), NULL, 0, &returned, NULL, NULL);
+        tcp_keepalive keepalive;
+        keepalive.onoff = 1;
+        keepalive.keepalivetime = timeouts.keepalivetime;
+        keepalive.keepaliveinterval = timeouts.keepaliveinterval;
+
+        DWORD returned = 0;
+        if (WSAIoctl(socket, SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), NULL, 0, &returned, NULL, NULL) == SOCKET_ERROR)
+            std::cerr << "WSAIoctl keepalive: " << WSAGetLastError() << std::endl;
+
+        // Caps retransmission of unacknowledged data. Keepalive probes do not run while such data is outstanding.
+        if (setsockopt(socket, IPPROTO_TCP, TCP_MAXRT, (const char*)&timeouts.maxrt, sizeof(timeouts.maxrt)) == SOCKET_ERROR)
+            std::cerr << "setsockopt maxrt: " << WSAGetLastError();
 #else
-            int32_t timeout = std::max(5, static_cast<int32_t>(qos::keepalive_timeout().total_seconds()));
-            setsockopt(m_socket.native_handle(), IPPROTO_TCP, TCP_KEEPIDLE, &timeout, sizeof(timeout));
-            timeout = 1;
-            setsockopt(m_socket.native_handle(), IPPROTO_TCP, TCP_KEEPINTVL, &timeout, sizeof(timeout));
+        auto set_sockopt = [socket](int option, int value, const char* name)
+        {
+            if (setsockopt(socket, IPPROTO_TCP, option, &value, sizeof(value)) != 0)
+                std::cerr << "setsockopt " << name << ": " << std::strerror(errno) << std::endl;
+        };
+
+        set_sockopt(TCP_KEEPIDLE, timeouts.keepidle, "keepidle");
+        set_sockopt(TCP_KEEPINTVL, timeouts.keepintvl, "keepintvl");
+        set_sockopt(TCP_KEEPCNT, timeouts.keepcnt, "keepcnt");
+#ifdef TCP_USER_TIMEOUT
+        // Milliseconds transmitted data may stay unacknowledged. Also aborts an idle connection after the first unanswered probe.
+        set_sockopt(TCP_USER_TIMEOUT, timeouts.user_timeout, "user_timeout");
 #endif
-        }
+#endif
     }
 
     void write_head(void* data, uint64_t sign)
