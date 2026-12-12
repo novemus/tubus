@@ -1,5 +1,9 @@
 # Change Log
 
+## 1.3.2 (Dec 12, 2026)
+
+- Abort a dead tcp peer within the keepalive timeout.
+
 ## 1.3.1 (Jul 11, 2026)
 
 - Accept partially specified UDP peer.
